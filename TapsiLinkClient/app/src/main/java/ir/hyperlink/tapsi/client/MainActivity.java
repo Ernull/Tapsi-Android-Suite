@@ -604,10 +604,53 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean isCerberusMarketJwt(String value) {
+        if (value == null || value.isEmpty()) return false;
+        if (value.contains("cerberus.membership") || value.contains("TapsiMarket")) return true;
+        String[] segments = value.split("\\.");
+        if (segments.length >= 2 && value.length() > 40) {
+            try {
+                byte[] decoded = android.util.Base64.decode(
+                        segments[1], android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING
+                );
+                String payload = new String(decoded, StandardCharsets.UTF_8);
+                return payload.contains("cerberus") || payload.contains("TapsiMarket") || payload.contains("tapsi.markets");
+            } catch (Exception ignored) {
+            }
+        }
+        return false;
+    }
+
+    private String sanitizeLocalStorageForCab(String localStorageRaw) {
+        if (localStorageRaw == null || localStorageRaw.trim().isEmpty()) return "{}";
+        try {
+            JSONObject ls = new JSONObject(localStorageRaw);
+            JSONObject cleaned = new JSONObject();
+            JSONArray names = ls.names();
+            if (names != null) {
+                for (int i = 0; i < names.length(); i++) {
+                    String k = names.optString(i);
+                    String v = ls.optString(k, "");
+                    if (isCerberusMarketJwt(v)
+                            || v.contains("cerberus.membership")
+                            || v.contains("TapsiMarket")
+                            || v.contains("tapsi.markets")
+                            || k.toLowerCase(Locale.US).contains("cerberus")) {
+                        continue;
+                    }
+                    cleaned.put(k, ls.get(k));
+                }
+            }
+            return cleaned.toString();
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
     /**
      * تزریق هوشمند کوکی‌ها:
-     * 1) فرمت جدید آرایه JSON با دامنه دقیق (بدون تداخل بین tapsi.cab و tapsi.markets)
-     * 2) فرمت قدیمی آبجکت JSON یا رشته k=v; ... (برای سازگاری کامل با لایسنس‌های قبلی)
+     * 1) فرمت جدید آرایه JSON با دامنه دقیق (سازگار با لایسنس‌های v2.2)
+     * 2) فرمت استاندارد رشته‌ای k=v; ... و آبجکت JSON (سازگار با v2.0/v2.1/v2.3 و لایسنس‌های قدیمی)
      */
     private void injectCookiesSmart(String rawCookies) {
         if (rawCookies == null) return;
@@ -619,14 +662,23 @@ public class MainActivity extends Activity {
         if (trimmed.startsWith("[")) {
             try {
                 JSONArray arr = new JSONArray(trimmed);
+                Set<String> seenCabNames = new HashSet<>();
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject obj = arr.optJSONObject(i);
                     if (obj == null) continue;
                     String name = obj.optString("name", "").trim();
                     String value = obj.optString("value", "").trim();
-                    String domain = obj.optString("domain", ".tapsi.cab").trim();
+                    String domain = obj.optString("domain", ".tapsi.cab").trim().toLowerCase(Locale.US);
                     if (name.isEmpty() || RESERVED_COOKIE_ATTRS.contains(name.toLowerCase(Locale.US))) continue;
                     if (!domain.startsWith(".")) domain = "." + domain;
+
+                    // روی دامنه اصلی تپسی، از توکن‌های مارکت/سربروس و بازنویسی کوکی اول جلوگیری کن
+                    if (".tapsi.cab".equals(domain)) {
+                        if (isCerberusMarketJwt(value)) continue;
+                        if (seenCabNames.contains(name)) continue;
+                        seenCabNames.add(name);
+                    }
+
                     String baseUrl = "https://" + domain.substring(1);
                     String header = name + "=" + value + "; Domain=" + domain + "; Path=/; Secure";
                     cm.setCookie(baseUrl, header);
@@ -657,7 +709,7 @@ public class MainActivity extends Activity {
         for (String domain : LEGACY_TARGET_DOMAINS) {
             String host = domain.startsWith(".") ? domain.substring(1) : domain;
             String baseUrl = "https://" + host;
-            boolean keepFirstOnly = ".tapsi.cab".equals(domain);
+            boolean isCabDomain = ".tapsi.cab".equals(domain);
             Set<String> seenCabNames = new HashSet<>();
 
             for (String part : parts) {
@@ -670,7 +722,8 @@ public class MainActivity extends Activity {
                 String value = p.substring(eqIdx + 1).trim();
                 if (RESERVED_COOKIE_ATTRS.contains(name.toLowerCase(Locale.US))) continue;
 
-                if (keepFirstOnly) {
+                if (isCabDomain) {
+                    if (isCerberusMarketJwt(value)) continue;
                     if (seenCabNames.contains(name)) continue;
                     seenCabNames.add(name);
                 }
@@ -684,13 +737,13 @@ public class MainActivity extends Activity {
 
     /**
      * تزریق زمان اجرا:
-     * 1) بازیابی امن localStorage روی app.tapsi.cab (فقط یک‌بار برای هر لایسنس)
+     * 1) بازیابی امن localStorage پاک‌سازی‌شده (بدون توکن‌های Cerberus/TapsiMarket) روی app.tapsi.cab
      * 2) پاک‌سازی اولیه localStorage روی tapsi.markets تا SSO بدون تداخل اجرا شود
      * 3) تزریق Fallback موقعیت مکانی (GPS)
      */
     private String buildRuntimeInjectionScript(String url) {
         String safeLic = JSONObject.quote(activeLicenseKey != null ? activeLicenseKey : "");
-        String safeLs = JSONObject.quote(activeLocalStorage != null ? activeLocalStorage : "{}");
+        String safeCabLs = JSONObject.quote(sanitizeLocalStorageForCab(activeLocalStorage));
         return "(function(){"
                 + "try{"
                 + "var host=window.location.hostname||'';"
@@ -699,7 +752,7 @@ public class MainActivity extends Activity {
                 + "var ck='__tapsi_cab_ls_init_'+lic;"
                 + "if(window.sessionStorage.getItem(ck)!=='1'){"
                 + "window.sessionStorage.setItem(ck,'1');"
-                + "var lsObj=JSON.parse(" + safeLs + ");"
+                + "var lsObj=JSON.parse(" + safeCabLs + ");"
                 + "if(lsObj&&typeof lsObj==='object'){"
                 + "for(var k in lsObj){if(Object.prototype.hasOwnProperty.call(lsObj,k)){"
                 + "if(!window.localStorage.getItem(k)){window.localStorage.setItem(k,typeof lsObj[k]==='string'?lsObj[k]:JSON.stringify(lsObj[k]));}"
